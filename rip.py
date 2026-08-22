@@ -14,6 +14,9 @@ def invalid_usage():
 
 
 if __name__ == "__main__":
+    nocompress = "--nocompress" in sys.argv
+    sys.argv = [arg for arg in sys.argv if not arg.startswith("-")]
+
     if len(sys.argv) < 2:
         invalid_usage()
         sys.exit()
@@ -174,6 +177,9 @@ if __name__ == "__main__":
 
         res = subprocess.run(["rm", "-r", f"{media_dir}/{DRIVE_NUM}"], capture_output=True)
         res.check_returncode()
+
+        if nocompress:
+            subprocess.run(["touch", f"{media_dir}/nocompress"])
 
         print(f"Done!\nOutput: {media_dir}/{filename}{' - ' + quality if quality else ''}.mkv")
         sys.exit()
