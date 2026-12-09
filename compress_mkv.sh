@@ -7,13 +7,14 @@ set -e
 
 # Check if a filename was provided
 if [ $# -eq 0 ]; then
-    echo "Usage: $0 <input> [--sdr] [--gpu]"
+    echo "Usage: $0 <input> [--sdr] [--gpu] [--tmp-dir=<directory>]"
     echo ""
     echo "Options:"
     echo "  <input>       Path to input MKV file or directory"
     echo "  --sdr         Force SDR output (tone mapping from HDR input)"
     echo "                If not specified, outputs HDR10 (10-bit color)"
     echo "  --gpu         Use GPU hardware acceleration (VAAPI)"
+    echo "  --tmp-dir     Directory for temporary encoded output (default: /tmp)"
     echo ""
     echo "Note: Output is always in MKV format to preserve multiple audio tracks"
     echo ""
@@ -30,6 +31,7 @@ output_sdr=false
 overwrite=false
 gpu=""
 input_path=""
+tmp_dir="/tmp"
 
 # Parse arguments
 while [ $# -gt 0 ]; do
@@ -42,6 +44,17 @@ while [ $# -gt 0 ]; do
             ;;
         --gpu)
             gpu="vaapi"
+            ;;
+        --tmp-dir=*)
+            tmp_dir="${1#*=}"
+            ;;
+        --tmp-dir)
+            if [ $# -lt 2 ] || [[ "$2" == --* ]]; then
+                echo "Error: --tmp-dir requires a directory." >&2
+                exit 1
+            fi
+            tmp_dir="$2"
+            shift
             ;;
         *)
             if [ -z "$input_path" ]; then
@@ -66,6 +79,12 @@ if [ ! -e "$input_path" ]; then
     exit 1
 fi
 
+if [ ! -d "$tmp_dir" ] || [ ! -w "$tmp_dir" ] || [ ! -x "$tmp_dir" ]; then
+    echo "Error: Temporary directory '$tmp_dir' must exist and be writable." >&2
+    exit 1
+fi
+tmp_dir=$(cd -- "$tmp_dir" && pwd -P)
+
 # Persistent skip list (absolute paths, one per line) stored in the directory
 # the script is invoked from. Files listed here are skipped on future runs —
 # typically because a previous run couldn't shrink them past the reduction
@@ -84,7 +103,7 @@ trap 'status=$?; if [ "$status" -ne 0 ]; then log "ERROR: Run failed (exit $stat
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-log "Run started: input=$input_path, sdr=$output_sdr, gpu=${gpu:-cpu}, overwrite=$overwrite"
+log "Run started: input=$input_path, sdr=$output_sdr, gpu=${gpu:-cpu}, overwrite=$overwrite, tmp_dir=$tmp_dir"
 echo "Log: $log_file"
 
 # Get list of MKV files
@@ -145,7 +164,8 @@ fi
 # Detect if a file has interlaced video
 is_interlaced() {
     local field_order
-    field_order=$(ffprobe -v error -select_streams v:0 -show_entries stream=field_order -of csv=s=x:p=0 "$1" 2>/dev/null)
+    # Side data can add CSV separators (e.g. "ttx"); read only the scalar tag.
+    field_order=$(ffprobe -v error -select_streams v:0 -show_entries stream=field_order:stream_side_data= -of default=noprint_wrappers=1:nokey=1 "$1" 2>/dev/null)
     [[ "$field_order" == "tt" || "$field_order" == "bb" || "$field_order" == "tb" || "$field_order" == "bt" ]]
 }
 
@@ -308,8 +328,8 @@ for input_file in "${mkv_files[@]}"; do
 
     log "Compressing $input_file: size=$(numfmt --to=iec "$before_size"), acceleration=${gpu:-none}, CRF=$crf, maxrate=$maxrate"
 
-    # Write to a local temp file to avoid NFS write latency during encoding
-    tmp_output=$(mktemp "/tmp/compress_mkv_XXXXXX.mkv")
+    # Stage encoded output in the chosen directory before copying it back.
+    tmp_output=$(mktemp "${tmp_dir%/}/compress_mkv_XXXXXX.mkv")
     rm "$tmp_output"
 
     # Detect if input is HDR

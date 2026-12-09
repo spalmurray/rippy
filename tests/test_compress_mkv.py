@@ -38,10 +38,14 @@ if name == "ffprobe":
     if query.startswith("stream=color_"):
         variable = "SOURCE_TRANSFER" if "color_transfer" in query else "SOURCE_PRIMARIES"
         value = os.environ.get(variable, value)
+    elif query.startswith("stream=field_order"):
+        value = os.environ.get("SOURCE_FIELD_ORDER", value)
+    if query.startswith(("stream=color_", "stream=field_order")):
         if os.environ.get("SOURCE_SIDE_DATA") and ":stream_side_data=" not in query:
             value += "x"
     print(value)
 elif name == "mktemp":
+    Path("mktemp-args.json").write_text(json.dumps(args))
     output = Path.cwd() / "encoding-temp.mkv"
     output.touch()
     print(output)
@@ -206,6 +210,104 @@ class CompressionLoggingTests(unittest.TestCase):
         args = json.loads((self.root / "encoder-args.json").read_text())
         self.assertEqual(args[args.index("-c:v") + 1], "hevc_vaapi")
         self.assertEqual(args[args.index("-vf") + 1], "format=p010,hwupload")
+
+    def test_interlaced_field_orders_with_and_without_side_data(self):
+        source = self.media("interlaced.mkv")
+        for field_order in ("tt", "bb", "tb", "bt"):
+            for side_data in ("", "1"):
+                with self.subTest(field_order=field_order, side_data=side_data):
+                    result = self.run_script(
+                        source, SOURCE_FIELD_ORDER=field_order, SOURCE_SIDE_DATA=side_data
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("Interlaced input detected, will deinterlace", result.stdout)
+                    args = json.loads((self.root / "encoder-args.json").read_text())
+                    self.assertEqual(args[args.index("-vf") + 1], "yadif")
+
+    def test_interlaced_filter_order_for_hdr_gpu_and_tone_mapping(self):
+        source = self.media("interlaced.mkv")
+        cases = (
+            ((), "smpte2084", "bt2020", "yadif"),
+            (("--gpu",), "bt709", "bt709", "yadif,format=nv12,hwupload"),
+            (("--gpu",), "smpte2084", "bt2020", "yadif,format=p010,hwupload"),
+            (("--sdr",), "smpte2084", "bt2020", None),
+            (("--sdr", "--gpu"), "smpte2084", "bt2020", None),
+        )
+        for flags, transfer, primaries, expected_filter in cases:
+            with self.subTest(flags=flags, transfer=transfer):
+                result = self.run_script(
+                    source, *flags, SOURCE_FIELD_ORDER="tt", SOURCE_SIDE_DATA="1",
+                    SOURCE_TRANSFER=transfer, SOURCE_PRIMARIES=primaries,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                args = json.loads((self.root / "encoder-args.json").read_text())
+                self.assertIn("-vf", args)
+                video_filter = args[args.index("-vf") + 1]
+                if expected_filter is not None:
+                    self.assertEqual(video_filter, expected_filter)
+                else:
+                    self.assertTrue(video_filter.startswith("yadif,zscale="), video_filter)
+                    self.assertIn("tonemap=", video_filter)
+                    expected_end = "format=nv12,hwupload" if "--gpu" in flags else "format=yuv420p"
+                    self.assertTrue(video_filter.endswith(expected_end), video_filter)
+
+    def test_progressive_and_unknown_field_orders_are_not_deinterlaced(self):
+        source = self.media("progressive.mkv")
+        for field_order in ("progressive", "unknown", ""):
+            for side_data in ("", "1"):
+                with self.subTest(field_order=field_order, side_data=side_data):
+                    result = self.run_script(
+                        source, SOURCE_FIELD_ORDER=field_order, SOURCE_SIDE_DATA=side_data
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertNotIn("Interlaced input detected", result.stdout)
+                    args = json.loads((self.root / "encoder-args.json").read_text())
+                    self.assertNotIn("-vf", args)
+
+    def test_default_tmp_dir_is_unchanged(self):
+        source = self.media("movie.mkv")
+        result = self.run_script(source)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = json.loads((self.root / "mktemp-args.json").read_text())
+        self.assertEqual(Path(args[0]).parent, Path("/tmp").resolve())
+        self.assertEqual(Path(args[0]).name, "compress_mkv_XXXXXX.mkv")
+
+    def test_tmp_dir_override_supports_spaces_and_relative_paths(self):
+        source = self.media("movie.mkv")
+        scratch = self.root / "encoding scratch"
+        scratch.mkdir()
+        cases = (
+            ((f"--tmp-dir={scratch}",), scratch),
+            (("--tmp-dir", str(scratch)), scratch),
+            (("--tmp-dir=encoding scratch",), scratch),
+            (("--tmp-dir=.",), self.root),
+        )
+        for flags, expected_directory in cases:
+            with self.subTest(flags=flags):
+                result = self.run_script(source, *flags)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                args = json.loads((self.root / "mktemp-args.json").read_text())
+                self.assertEqual(Path(args[0]).parent, expected_directory.resolve())
+                self.assertEqual(Path(args[0]).name, "compress_mkv_XXXXXX.mkv")
+                self.assertIn(f"tmp_dir={expected_directory.resolve()}", result.stdout)
+
+    def test_invalid_tmp_dir_fails_before_encoding(self):
+        source = self.media("movie.mkv")
+        cases = (
+            ((f"--tmp-dir={self.root / 'missing'}",), "Temporary directory"),
+            ((f"--tmp-dir={source}",), "Temporary directory"),
+            (("--tmp-dir=",), "Temporary directory"),
+            (("--tmp-dir",), "requires a directory"),
+            (("--tmp-dir", "--gpu"), "requires a directory"),
+        )
+        for flags, message in cases:
+            with self.subTest(flags=flags):
+                result = self.run_script(source, *flags)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                self.assertFalse((self.root / "encoder-args.json").exists())
+                self.assertFalse((self.root / "mktemp-args.json").exists())
+                self.assertEqual(source.stat().st_size, 1000)
 
     def test_overwrite(self):
         source = self.media("movie.mkv")
