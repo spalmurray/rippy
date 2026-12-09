@@ -72,6 +72,21 @@ fi
 # threshold.
 skip_list_file="$(pwd)/compress_mkv_skip.txt"
 
+# Append important events only; ffmpeg/rsync progress stays on the console.
+log_file="$(pwd)/compress_mkv.log"
+log() {
+    printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S%z')" "$*" | tee -a "$log_file"
+}
+
+# Fail before doing any work if the log cannot be opened.
+: >> "$log_file"
+trap 'status=$?; if [ "$status" -ne 0 ]; then log "ERROR: Run failed (exit $status), input: ${input_file:-$input_path}" >&2; fi' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+log "Run started: input=$input_path, sdr=$output_sdr, gpu=${gpu:-cpu}, overwrite=$overwrite"
+echo "Log: $log_file"
+
 # Get list of MKV files
 if [ -d "$input_path" ]; then
     echo "======================================"
@@ -95,7 +110,7 @@ if [ -d "$input_path" ]; then
         exit 1
     fi
 
-    echo "Found ${#mkv_files[@]} MKV file(s)"
+    log "Found ${#mkv_files[@]} MKV file(s) to inspect"
     echo ""
     echo "Files to process:"
     for file in "${mkv_files[@]}"; do
@@ -107,7 +122,7 @@ if [ -d "$input_path" ]; then
     echo "Do you want to convert these files? (y/n)"
     read -r response
     if [[ ! "$response" =~ ^[Yy]$ ]]; then
-        echo "Cancelled."
+        log "Run cancelled before compression"
         exit 0
     fi
     echo ""
@@ -223,6 +238,9 @@ fi
 # Process files
 total_files=${#mkv_files[@]}
 success_count=0
+compressed_count=0
+skipped_count=0
+discarded_count=0
 total_before=0
 total_after=0
 
@@ -241,7 +259,8 @@ for input_file in "${mkv_files[@]}"; do
         nocompress_root=$(dirname "$input_file")
     fi
     if has_nocompress_marker "$input_file" "$nocompress_root"; then
-        echo "Skipping $input_file (nocompress marker found)"
+        log "Skipping $input_file (nocompress marker found)"
+        skipped_count=$((skipped_count + 1))
         success_count=$((success_count + 1))
         continue
     fi
@@ -252,7 +271,8 @@ for input_file in "${mkv_files[@]}"; do
     # Skip if already compressed by this script
     compressed_tag=$(ffprobe -v error -show_entries format_tags=COMPRESSED_BY -of csv=p=0 "$input_file" 2>/dev/null)
     if [ "$compressed_tag" = "compress_mkv" ]; then
-        echo "Skipping $input_file (already compressed)"
+        log "Skipping $input_file (already compressed)"
+        skipped_count=$((skipped_count + 1))
         success_count=$((success_count + 1))
         continue
     fi
@@ -260,7 +280,8 @@ for input_file in "${mkv_files[@]}"; do
     # Skip if a previous run added this file to the persistent skip list
     input_abs="$(cd "$(dirname "$input_file")" && pwd -P)/$(basename "$input_file")"
     if [ -f "$skip_list_file" ] && grep -Fxq -- "$input_abs" "$skip_list_file"; then
-        echo "Skipping $input_file (in $skip_list_file)"
+        log "Skipping $input_file (in $skip_list_file)"
+        skipped_count=$((skipped_count + 1))
         success_count=$((success_count + 1))
         continue
     fi
@@ -273,7 +294,8 @@ for input_file in "${mkv_files[@]}"; do
     fi
     skip_bitrate_bps=$(numfmt --from=iec "$skip_bitrate" 2>/dev/null)
     if [[ "$src_bitrate" =~ ^[0-9]+$ ]] && [ -n "$skip_bitrate_bps" ] && [ "$src_bitrate" -le "$skip_bitrate_bps" ]; then
-        echo "Skipping $input_file (source bitrate $(numfmt --to=iec "$src_bitrate")bps <= threshold ${skip_bitrate}bps)"
+        log "Skipping $input_file (source bitrate $(numfmt --to=iec "$src_bitrate")bps <= threshold ${skip_bitrate}bps)"
+        skipped_count=$((skipped_count + 1))
         success_count=$((success_count + 1))
         continue
     fi
@@ -282,7 +304,7 @@ for input_file in "${mkv_files[@]}"; do
     before_size=$(stat -c '%s' "$input_file" 2>/dev/null || stat -f '%z' "$input_file")
     total_before=$((total_before + before_size))
 
-    echo "Starting compression..."
+    log "Compressing $input_file: size=$(numfmt --to=iec "$before_size"), acceleration=${gpu:-none}, CRF=$crf, maxrate=$maxrate"
 
     # Write to a local temp file to avoid NFS write latency during encoding
     tmp_output=$(mktemp "/tmp/compress_mkv_XXXXXX.mkv")
@@ -298,7 +320,7 @@ for input_file in "${mkv_files[@]}"; do
     input_is_interlaced=false
     if is_interlaced "$input_file"; then
         input_is_interlaced=true
-        echo "Interlaced input detected, will deinterlace"
+        log "Interlaced input detected, will deinterlace: $input_file"
     fi
 
     # Set encoder and hw options based on GPU flag
@@ -361,7 +383,7 @@ for input_file in "${mkv_files[@]}"; do
     metadata=(-metadata "COMPRESSED_BY=compress_mkv")
 
     if $output_sdr && $input_is_hdr; then
-        echo "Mode: SDR output (HDR→SDR tone mapping)"
+        log "Mode: SDR output (HDR→SDR tone mapping)"
         ffmpeg $hw_init -i "$input_file" \
             -map 0:v "${audio_map[@]}" "${sub_map[@]}" \
             "${quality_args[@]}" \
@@ -372,7 +394,7 @@ for input_file in "${mkv_files[@]}"; do
             "${metadata[@]}" \
             "$tmp_output"
     elif $input_is_hdr; then
-        echo "Mode: HDR10 passthrough (preserving HDR metadata)"
+        log "Mode: HDR10 passthrough (preserving HDR metadata)"
         ffmpeg $hw_init -i "$input_file" \
             -map 0:v "${audio_map[@]}" "${sub_map[@]}" \
             "${quality_args[@]}" \
@@ -386,7 +408,7 @@ for input_file in "${mkv_files[@]}"; do
             "${metadata[@]}" \
             "$tmp_output"
     else
-        echo "Mode: SDR output"
+        log "Mode: SDR output"
         ffmpeg $hw_init -i "$input_file" -map 0:v "${audio_map[@]}" "${sub_map[@]}" "${quality_args[@]}" ${sdr_plain_vf:+-vf "$sdr_plain_vf"} -c:v "$encoder" -color_primaries bt709 -color_trc bt709 -colorspace bt709 -c:a copy "${sub_codec[@]}" "${metadata[@]}" "$tmp_output"
     fi
 
@@ -394,13 +416,14 @@ for input_file in "${mkv_files[@]}"; do
     tmp_size=$(stat -c '%s' "$tmp_output" 2>/dev/null || stat -f '%z' "$tmp_output")
     reduction_pct=$(( (before_size - tmp_size) * 100 / before_size ))
     if [ "$reduction_pct" -lt 33 ]; then
-        echo "Insufficient reduction: $(numfmt --to=iec "$before_size") -> $(numfmt --to=iec "$tmp_size") (${reduction_pct}%, need >=33%). Discarding compressed file, keeping original."
+        log "Insufficient reduction for $input_file: $(numfmt --to=iec "$before_size") -> $(numfmt --to=iec "$tmp_size") (${reduction_pct}%, need >=33%). Discarding compressed file, keeping original."
         rm "$tmp_output"
 
         # Record this file so future runs skip it.
         echo "$input_abs" >> "$skip_list_file"
-        echo "Added to skip list: $skip_list_file"
+        log "Added to skip list: $skip_list_file"
 
+        discarded_count=$((discarded_count + 1))
         total_after=$((total_after + before_size))
         success_count=$((success_count + 1))
         echo ""
@@ -411,14 +434,16 @@ for input_file in "${mkv_files[@]}"; do
     original_ts=$(stat -c '%Y' "$input_file" 2>/dev/null || stat -f '%m' "$input_file")
     if [ "$overwrite" = true ]; then
         echo "Copying to final location..."
-        rsync --progress "$tmp_output" "$input_file" && rm "$tmp_output"
+        rsync --progress "$tmp_output" "$input_file"
+        rm "$tmp_output"
         touch -d "@$original_ts" "$input_file" 2>/dev/null || touch -t "$(date -r "$original_ts" '+%Y%m%d%H%M.%S')" "$input_file"
     else
         output_file="${input_file%.mkv}_compressed.mkv"
         echo "Copying to final location..."
-        rsync --progress "$tmp_output" "$output_file" && rm "$tmp_output"
+        rsync --progress "$tmp_output" "$output_file"
+        rm "$tmp_output"
         touch -d "@$original_ts" "$output_file" 2>/dev/null || touch -t "$(date -r "$original_ts" '+%Y%m%d%H%M.%S')" "$output_file"
-        echo "Output: $output_file"
+        log "Output: $output_file"
     fi
 
     # Track file size after compression
@@ -430,23 +455,19 @@ for input_file in "${mkv_files[@]}"; do
     total_after=$((total_after + after_size))
     saved=$((before_size - after_size))
     pct=$((saved * 100 / before_size))
-    echo "Size: $(numfmt --to=iec "$before_size") -> $(numfmt --to=iec "$after_size") (saved $(numfmt --to=iec "$saved"), ${pct}%)"
+    log "Compressed $input_file: $(numfmt --to=iec "$before_size") -> $(numfmt --to=iec "$after_size") (saved $(numfmt --to=iec "$saved"), ${pct}%)"
 
+    compressed_count=$((compressed_count + 1))
     success_count=$((success_count + 1))
     echo ""
 done
 
 echo ""
 echo "======================================"
-if [ ${#mkv_files[@]} -gt 1 ]; then
-    echo "Batch compression complete!"
-    echo "Processed: $success_count / $total_files files"
-else
-    echo "Compression complete!"
-fi
+log "Run complete: processed=$success_count/$total_files, compressed=$compressed_count, skipped=$skipped_count, discarded=$discarded_count"
 if [ "$total_before" -gt 0 ]; then
     total_saved=$((total_before - total_after))
     total_pct=$((total_saved * 100 / total_before))
-    echo "Total: $(numfmt --to=iec "$total_before") -> $(numfmt --to=iec "$total_after") (saved $(numfmt --to=iec "$total_saved"), ${total_pct}%)"
+    log "Total (compression attempts only): $(numfmt --to=iec "$total_before") -> $(numfmt --to=iec "$total_after") (saved $(numfmt --to=iec "$total_saved"), ${total_pct}%)"
 fi
 echo "======================================"
