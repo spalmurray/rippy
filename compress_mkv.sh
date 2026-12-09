@@ -152,14 +152,16 @@ is_interlaced() {
 # Detect if a file has HDR color transfer characteristics
 is_hdr() {
     local transfer color_primaries
-    transfer=$(ffprobe -v error -select_streams v:0 -show_entries stream=color_transfer -of csv=s=x:p=0 "$1" 2>/dev/null | tr -d ',')
+    # CSV can append side-data separators (e.g. "smpte2084x" for Dolby Vision).
+    # Suppress side data explicitly and read only the scalar tag value.
+    transfer=$(ffprobe -v error -select_streams v:0 -show_entries stream=color_transfer:stream_side_data= -of default=noprint_wrappers=1:nokey=1 "$1" 2>/dev/null)
     # smpte2084 = PQ (HDR10), arib-std-b67 = HLG
     if [[ "$transfer" == "smpte2084" || "$transfer" == "arib-std-b67" ]]; then
         return 0
     fi
     # Fallback: BT.2020 primaries indicate wide color gamut / HDR content
     # even when the transfer characteristic isn't explicitly tagged
-    color_primaries=$(ffprobe -v error -select_streams v:0 -show_entries stream=color_primaries -of csv=s=x:p=0 "$1" 2>/dev/null | tr -d ',')
+    color_primaries=$(ffprobe -v error -select_streams v:0 -show_entries stream=color_primaries:stream_side_data= -of default=noprint_wrappers=1:nokey=1 "$1" 2>/dev/null)
     [[ "$color_primaries" == "bt2020" ]]
 }
 
@@ -214,7 +216,7 @@ if [ ${#mkv_files[@]} -eq 1 ]; then
     if $output_sdr && is_hdr "$input_path"; then
         mode_text="SDR output (HDR→SDR tone mapping)"
     elif is_hdr "$input_path"; then
-        mode_text="HDR10 passthrough"
+        mode_text="HDR10 output (10-bit HEVC re-encode)"
     else
         mode_text="SDR output"
     fi
@@ -394,7 +396,7 @@ for input_file in "${mkv_files[@]}"; do
             "${metadata[@]}" \
             "$tmp_output"
     elif $input_is_hdr; then
-        log "Mode: HDR10 passthrough (preserving HDR metadata)"
+        log "Mode: HDR10 output (10-bit HEVC re-encode; HDR metadata preservation not guaranteed)"
         ffmpeg $hw_init -i "$input_file" \
             -map 0:v "${audio_map[@]}" "${sub_map[@]}" \
             "${quality_args[@]}" \
