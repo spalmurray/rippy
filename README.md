@@ -18,3 +18,34 @@ attempts only. ffmpeg and rsync progress stays on the console, out of the log.
 
 Watch important events during a run with `tail -f compress_mkv.log`.
 
+## HDR detection and library audit
+
+HDR detection reads PQ/HLG transfer tags, falling back to BT.2020 primaries.
+It explicitly excludes ffprobe side data so Dolby Vision metadata cannot add
+CSV separators to the tag values and cause HDR movies to be treated as SDR.
+Restart any already-running compression batch to load the fixed detector.
+
+Audit every movie recursively without encoding or modifying media:
+
+```bash
+python3 audit_hdr.py /path/to/movies
+# Full metadata plus a tag/side-data inventory, suitable for further analysis:
+python3 audit_hdr.py /path/to/movies --json > hdr_audit.json
+```
+
+The audit includes compressed files, `nocompress` directories, and common video
+extensions (case-insensitive). It reports every file's color tags, pixel format,
+HDR detection result, side-data types, and warnings for missing/ambiguous tags,
+stream/frame disagreements, and HDR metadata the compressor does not explicitly
+preserve. Probe failures are reported without stopping the scan; failures,
+inaccessible directories, or no movie files cause a nonzero exit status.
+
+Only the first video packet/frame is sampled for frame-level metadata, so this
+is not proof that metadata is absent elsewhere in a movie. HDR10+ and Dolby Vision
+are not guaranteed to survive compression. HLG is currently relabeled PQ without
+conversion, and BT.2020 alone does not prove HDR; both cases are flagged for review.
+Files already overwritten with incorrect SDR tags cannot reliably be identified
+or repaired from those tags alone; compare against an original copy.
+
+Run regression tests with `python3 -m unittest discover -s tests`.
+
